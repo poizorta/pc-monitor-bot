@@ -1,0 +1,8 @@
+psutil==7.0.0
+requests==2.32.3
+python-dotenv==1.0.1
+
+# Только для Windows — нужен для чтения температуры CPU через
+# LibreHardwareMonitor/OpenHardwareMonitor (WMI). На Linux/macOS не ставится.
+wmi==1.5.1; sys_platform == 'win32'
+pywin32; sys_platform == 'win32'
