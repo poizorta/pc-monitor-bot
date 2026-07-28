@@ -13,8 +13,17 @@ Telegram-бот — в том числе для /status и для фоновой
     psutil.sensors_temperatures() (нужен lm-sensors); на Windows psutil
     температуры не отдаёт вообще — используется WMI-неймспейс
     LibreHardwareMonitor/OpenHardwareMonitor, если один из них запущен.
-  * GPU — через `nvidia-smi` (нужны видеокарта и драйвер NVIDIA). Для
-    AMD/Intel GPU показатели сейчас недоступны.
+  * GPU — поддерживаются NVIDIA, AMD и Intel:
+      - NVIDIA (Windows/Linux) — через `nvidia-smi` (ставится с драйвером).
+      - AMD на Linux — напрямую из sysfs (драйвер amdgpu уже в ядре,
+        дополнительных утилит не требуется): загрузка, память, температура.
+      - Intel на Linux — обнаруживается через sysfs (название карты), но
+        загрузка и температура сейчас не читаются (штатно нужен
+        intel_gpu_top с правами root, а его вывод слишком нестабилен
+        между версиями, чтобы разбирать надёжно).
+      - AMD/Intel на Windows (и NVIDIA как запасной вариант, если
+        nvidia-smi недоступен) — через тот же WMI-неймспейс
+        LibreHardwareMonitor/OpenHardwareMonitor, что и для температуры CPU.
   * RAM — psutil.virtual_memory() (везде).
   * Диски — место через psutil.disk_usage() (везде). Температура — через
     `smartctl`, если он установлен и запущен с достаточными правами;
@@ -28,7 +37,9 @@ Telegram-бот — в том числе для /status и для фоновой
 """
 
 import dataclasses
+import os
 import platform
+import re
 import shutil
 import subprocess
 import time
@@ -36,6 +47,10 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 
 import psutil
+
+# card0, card1, ... в /sys/class/drm — сами GPU-устройства (в отличие от
+# card0-DP-1 и подобных, которые описывают видеовыходы, а не карту).
+_CARD_DIR_RE = re.compile(r"^card\d+$")
 
 
 # ---------------------------------------------------------------------------
@@ -161,7 +176,7 @@ def _read_cpu_temp_windows() -> Optional[float]:
     return None
 
 
-def _read_gpus() -> List[GpuInfo]:
+def _read_gpus_nvidia() -> List[GpuInfo]:
     if shutil.which("nvidia-smi") is None:
         return []
 
@@ -194,6 +209,215 @@ def _read_gpus() -> List[GpuInfo]:
                 fan_percent=_to_float(fan),
             )
         )
+    return gpus
+
+
+def _read_text_file(path: str) -> Optional[str]:
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except (OSError, ValueError):
+        return None
+
+
+def _pci_slot_from_device_dir(device_dir: str) -> Optional[str]:
+    """/sys/class/drm/cardN/device — симлинк на .../0000:03:00.0. Достаём
+    PCI-адрес из него, чтобы потом по возможности спросить у lspci
+    человекочитаемое название карты."""
+    try:
+        real = os.path.realpath(device_dir)
+    except OSError:
+        return None
+    return os.path.basename(real) or None
+
+
+def _lspci_name_for_slot(slot: Optional[str]) -> Optional[str]:
+    if not slot or shutil.which("lspci") is None:
+        return None
+    try:
+        result = subprocess.run(["lspci", "-s", slot], capture_output=True, text=True, timeout=3)
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    line = result.stdout.strip()
+    if not line:
+        return None
+    # формат строки: "03:00.0 VGA compatible controller: AMD/ATI ... [1002:XXXX]"
+    return line.split(":", 2)[-1].strip() if ":" in line else line
+
+
+def _read_amd_hwmon_temp(device_dir: str) -> Optional[float]:
+    hwmon_root = os.path.join(device_dir, "hwmon")
+    if not os.path.isdir(hwmon_root):
+        return None
+    try:
+        subdirs = sorted(os.listdir(hwmon_root))
+    except OSError:
+        return None
+    for sub in subdirs:
+        value = _to_float(_read_text_file(os.path.join(hwmon_root, sub, "temp1_input")))
+        if value is not None:
+            return round(value / 1000.0, 1)  # millidegrees -> °C
+    return None
+
+
+def _read_gpus_amd_linux(drm_path: str = "/sys/class/drm") -> List[GpuInfo]:
+    """AMD GPU на Linux читаются напрямую из sysfs — драйвер amdgpu уже
+    в ядре, дополнительных утилит не требуется. drm_path вынесен
+    параметром для юнит-тестов (в реальной работе всегда /sys/class/drm)."""
+    if not os.path.isdir(drm_path):
+        return []
+
+    gpus = []
+    try:
+        entries = sorted(os.listdir(drm_path))
+    except OSError:
+        return []
+
+    for entry in entries:
+        if not _CARD_DIR_RE.match(entry):
+            continue
+        device_dir = os.path.join(drm_path, entry, "device")
+        vendor = _read_text_file(os.path.join(device_dir, "vendor"))
+        if vendor != "0x1002":  # PCI vendor ID видеокарт AMD/ATI
+            continue
+
+        slot = _pci_slot_from_device_dir(device_dir)
+        name = _lspci_name_for_slot(slot) or "AMD GPU"
+
+        load = _to_float(_read_text_file(os.path.join(device_dir, "gpu_busy_percent")))
+        mem_used_bytes = _to_float(_read_text_file(os.path.join(device_dir, "mem_info_vram_used")))
+        mem_total_bytes = _to_float(_read_text_file(os.path.join(device_dir, "mem_info_vram_total")))
+
+        gpus.append(
+            GpuInfo(
+                name=name,
+                load_percent=load,
+                mem_used_mb=round(mem_used_bytes / 1024 ** 2, 1) if mem_used_bytes is not None else None,
+                mem_total_mb=round(mem_total_bytes / 1024 ** 2, 1) if mem_total_bytes is not None else None,
+                temp_c=_read_amd_hwmon_temp(device_dir),
+                fan_percent=None,
+            )
+        )
+    return gpus
+
+
+def _read_gpus_intel_linux(drm_path: str = "/sys/class/drm") -> List[GpuInfo]:
+    """Intel GPU на Linux: обнаруживаем через sysfs (надёжно), но загрузку
+    и температуру пока не читаем — для загрузки штатно нужен intel_gpu_top
+    с правами root, а его вывод слишком сильно меняется между версиями,
+    чтобы разбирать его надёжно без реального железа под рукой для
+    проверки. Показываем карту с «н/д» вместо того, чтобы гадать.
+    drm_path вынесен параметром для юнит-тестов."""
+    if not os.path.isdir(drm_path):
+        return []
+
+    gpus = []
+    try:
+        entries = sorted(os.listdir(drm_path))
+    except OSError:
+        return []
+
+    for entry in entries:
+        if not _CARD_DIR_RE.match(entry):
+            continue
+        device_dir = os.path.join(drm_path, entry, "device")
+        vendor = _read_text_file(os.path.join(device_dir, "vendor"))
+        if vendor != "0x8086":  # PCI vendor ID видеокарт Intel
+            continue
+
+        slot = _pci_slot_from_device_dir(device_dir)
+        name = _lspci_name_for_slot(slot) or "Intel GPU"
+        gpus.append(
+            GpuInfo(name=name, load_percent=None, mem_used_mb=None, mem_total_mb=None, temp_c=None, fan_percent=None)
+        )
+    return gpus
+
+
+def _first_sensor_value(sensors, sensor_type: str, name_contains: Optional[str] = None) -> Optional[float]:
+    for s in sensors:
+        if getattr(s, "SensorType", "") != sensor_type:
+            continue
+        if name_contains and name_contains.lower() not in (getattr(s, "Name", "") or "").lower():
+            continue
+        value = getattr(s, "Value", None)
+        if value is not None:
+            try:
+                return round(float(value), 1)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _read_gpus_windows_lhm(include_nvidia: bool) -> List[GpuInfo]:
+    """Windows: GPU любого производителя (AMD/Intel, и NVIDIA как запасной
+    вариант, если nvidia-smi недоступен) — через WMI-неймспейс
+    LibreHardwareMonitor/OpenHardwareMonitor, тот же, что уже используется
+    для температуры CPU. Требует, чтобы одна из этих программ была
+    запущена (желательно с правами администратора)."""
+    if platform.system() != "Windows":
+        return []
+    try:
+        import wmi  # type: ignore
+    except ImportError:
+        return []
+
+    for namespace in ("root\\LibreHardwareMonitor", "root\\OpenHardwareMonitor"):
+        try:
+            w = wmi.WMI(namespace=namespace)
+            hardware = w.Hardware()
+            sensors = w.Sensor()
+        except Exception:
+            continue
+
+        gpus = []
+        for hw in hardware:
+            hw_type = str(getattr(hw, "HardwareType", "")).lower()
+            if not hw_type.startswith("gpu"):
+                continue
+            if "nvidia" in hw_type and not include_nvidia:
+                continue  # NVIDIA уже покрыт через nvidia-smi — не дублируем
+
+            name = getattr(hw, "Name", None) or "GPU"
+            identifier = getattr(hw, "Identifier", None)
+            hw_sensors = [s for s in sensors if getattr(s, "Parent", None) == identifier]
+
+            load = _first_sensor_value(hw_sensors, "Load", name_contains="Core")
+            if load is None:
+                load = _first_sensor_value(hw_sensors, "Load")
+            mem_used = _first_sensor_value(hw_sensors, "SmallData", name_contains="Memory Used")
+            mem_total = _first_sensor_value(hw_sensors, "SmallData", name_contains="Memory Total")
+            fan = _first_sensor_value(hw_sensors, "Fan")
+
+            gpus.append(
+                GpuInfo(
+                    name=name,
+                    load_percent=load,
+                    mem_used_mb=mem_used,
+                    mem_total_mb=mem_total,
+                    temp_c=_first_sensor_value(hw_sensors, "Temperature"),
+                    fan_percent=fan,
+                )
+            )
+        if gpus:
+            return gpus
+    return []
+
+
+def _read_gpus() -> List[GpuInfo]:
+    """Собирает GPU со всех известных источников. Разные производители
+    читаются разными путями (см. докстринг модуля) — каждый деградирует
+    независимо и не мешает остальным, если недоступен."""
+    gpus = _read_gpus_nvidia()
+
+    system = platform.system()
+    if system == "Linux":
+        gpus += _read_gpus_amd_linux()
+        gpus += _read_gpus_intel_linux()
+    elif system == "Windows":
+        gpus += _read_gpus_windows_lhm(include_nvidia=not gpus)
+
     return gpus
 
 
@@ -416,7 +640,7 @@ def format_snapshot_text(snap: Snapshot) -> str:
             load_str = f"{gpu.load_percent:.0f}%" if gpu.load_percent is not None else "н/д"
             lines.append(f"🎮 GPU ({gpu.name}): {load_str}{temp_str}{mem_str}")
     else:
-        lines.append("🎮 GPU: не обнаружен (нужны видеокарта NVIDIA и nvidia-smi)")
+        lines.append("🎮 GPU: не обнаружен (поддерживаются NVIDIA/AMD/Intel — см. README)")
 
     ram = snap.ram
     lines.append(f"🧠 RAM: {ram.percent:.0f}% ({ram.used_gb:.1f}/{ram.total_gb:.1f} ГБ)")
